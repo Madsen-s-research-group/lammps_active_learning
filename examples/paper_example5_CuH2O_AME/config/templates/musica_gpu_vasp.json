@@ -1,0 +1,14 @@
+{
+  "remote_machine": "musica",
+  "partition": "zen4_0768_h100x4",
+  "conda_env": "lammps_al",
+  "conda_source": "/data/fs201236/nu90319/miniconda3/bin/activate",
+  "savepath": "/data/fs201236/nu90319/dump/remote_handler_vasp",
+  "template": "musica_gpu_vasp.sh.j2",
+  "resilient_connection": true,
+  "connection_retry_interval": 60,
+  "connection_max_wait": null,
+  "environment": {
+    "vasp": "# Non-interactive shells on musica get no module system; replicate the\n# site's /etc/profile.d/zzz-stack.sh + ~/.bashrc.d/asc-samrc setup.\nexport EESSI_SITE_SOFTWARE_PREFIX=\"/cvmfs/software.asc.ac.at\"\nexport EESSI_VERSION=2025.06\nexport EESSI_MODULE_STICKY=true\nexport LMOD_MODULERC=\"/cvmfs/software.eessi.io/host_injections/modulerc.lua\"\nexport LMOD_CACHED_LOADS=no\nsource /cvmfs/software.eessi.io/versions/2025.06/init/lmod/sh\nmodule use /cvmfs/software.asc.ac.at/init/modules\nmodule load VASP/6.6.1-NVHPC-25.9-CUDA-12.9.1\nexport VASP_PP_PATH=/data/fs201236/nu90319/paw\n# One MPI rank per GPU; the allocated CPU cores are shared out as OpenMP threads.\nNGPUS=${SLURM_GPUS_ON_NODE:-1}\nexport OMP_NUM_THREADS=$(( ${SLURM_CPUS_ON_NODE:-8} / NGPUS ))\nexport MKL_THREADING_LAYER=INTEL\nunset MKL_NUM_THREADS\nnvidia-smi --query-gpu=name,memory.total --format=csv || true"
+  }
+}
