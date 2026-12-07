@@ -98,6 +98,7 @@ jobs:
     outputs:
       # Set only once a push succeeded; empty means "use :cpu".
       image: ${{ steps.published.outputs.image }}
+      fallback: ${{ steps.plan.outputs.fallback }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -139,11 +140,14 @@ jobs:
             tag="branch-$(printf %s "$REF_NAME" | tr -c 'A-Za-z0-9_.-' -)"
           fi
 
-          echo "build=$build push=$push image=$IMAGE:$tag"
+          # OCI image names must be lowercase; the org name isn't.
+          image="${IMAGE,,}"
+          echo "build=$build push=$push image=$image:$tag"
           {
             echo "build=$build"
             echo "push=$push"
-            echo "image=$IMAGE:$tag"
+            echo "image=$image:$tag"
+            echo "fallback=$image:cpu"
           } >> "$GITHUB_OUTPUT"
 
       - uses: docker/setup-buildx-action@v3
@@ -193,7 +197,7 @@ jobs:
     runs-on: ubuntu-latest
     continue-on-error: true
     container:
-      image: ${{ needs.build-image.outputs.image || format('ghcr.io/{0}/lammps-mace:cpu', github.repository) }}
+      image: ${{ needs.build-image.outputs.image || needs.build-image.outputs.fallback }}
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
