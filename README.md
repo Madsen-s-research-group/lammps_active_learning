@@ -1,158 +1,118 @@
 # lammps_active_learning
 
-The **composition root** for LAMMPS active-learning (AL) projects. It owns the
-concrete LAMMPS sampler and the cluster-side payload it ships, and builds on
-`remote_handler` for everything generic:
+LAMMPS-based active-learning (AL) actors built on
+[`remote_handler`](https://github.com/nunglert/remote_handler).
+
+`remote_handler` provides the generic parts: the orchestration loop, the
+`Sampler`/`Selector`/`Evaluator`/`Trainer` interfaces, stock evaluators and
+trainers, and remote execution over SSH/SLURM. This repo provides the
+project-specific actors that plug into it, plus the cluster-side payload
+scripts they ship.
 
 ```
-lammps_active_learning   ← this repo: the LAMMPS MD Sampler + payload + wiring
-  └──▶ remote_handler     orchestration loop, Sampler/Evaluator/Trainer ABCs,
-                          concrete evaluators (VASP/ORCA) and trainers (MACE),
-                          remote-execution machinery (SingleScriptTask, SLURM)
+lammps_active_learning   LAMMPS sampler, committee-uncertainty selector,
+  │                      ROI embedding, VASP+D3 labelling, dashboard
+  └──▶ remote_handler     AL loop, actor interfaces, remote execution
 ```
 
-`remote_handler` deliberately does **not** contain concrete samplers — those are
-a *project* concern. The **LAMMPS sampler lives here** (`lammps_al.run.sampler`),
-implementing `remote_handler`'s `Sampler` interface.
+## Actors
 
-## What lives here
+| Loop role | Class | What it does |
+|---|---|---|
+| Sampler | `lammps_al.run.sampler.LammpsSampler` | Renders a jinja2 `lammps.in` template, runs LAMMPS MD on the cluster, and returns the trajectory as extxyz. The potential is chosen with `backend`: `"mace"` (default), `"ace"` or `"grace"`. |
+| Selector | `lammps_al.select.selector.CommitteeUncertaintySelector` | Scores every frame against the training committee and returns the trajectory with a per-atom `uncertainty` array. It annotates frames and does not reduce the set. |
+| Selector | `lammps_al.select.selector.PeakUncertaintySelector` | Host-side reducer that keeps the most uncertain frame in each of `bin_count` trajectory segments. |
+| Selector | `lammps_al.embedding.extractor.ROIExtractor` | Finds regions of interest in an annotated trajectory and carves, orients and cleans a box around each one. |
+| Sampler | `lammps_al.embedding.annealer.EmbeddingAnnealer` | Anneals each carved box in an amorphous matrix around a frozen ROI core. |
+| Evaluator | `lammps_al.label.evaluator.VaspD3Evaluator` | `remote_handler`'s VASP evaluator, with DFT-D3 (including the three-body term) computed by `simple-dft-d3` instead of VASP's `IVDW`. |
 
-- `lammps_al.run.sampler` — `LammpsSampler`, a native `remote_handler.Sampler`,
-  generic over the committee's potential family via `backend` (`"mace"` default,
-  `"ace"`, or `"grace"`). Per AL iteration it compiles the committee's model for
-  LAMMPS (`backend="mace"` only -- ACE's/GRACE's native pair styles need no compile
-  step), renders the user's `lammps.in` jinja2 template, runs a LAMMPS MD trajectory
-  on the cluster via a `remote_handler` `SingleScriptTask`, scores every frame's
-  local force-uncertainty against the committee (via the backend's ensemble ASE
-  calculator), and returns the most-uncertain frame from each of `num_samples`
-  trajectory segments, each tagged with a per-atom `uncertainty` array. Needs
-  the `[run]` extra. Supports `stub=True` for cluster-free dry runs.
-  For `backend="mace"`, the compile step targets one of two LAMMPS/MACE couplings,
-  chosen via `lammps_pair_style` (default `"mliap"`, unchanged production behaviour --
-  the ML-IAP `mliap unified` Python bridge, KOKKOS-on-GPU): `"mace"` is an
-  opt-in, CPU-testable alternative (LAMMPS's native `pair_style mace`, the
-  `ML-MACE` package built against LibTorch directly) used only by the
-  `lammps` CI/local test tier, not a production default -- see that
-  sampler's module docstring for why. For `backend="ace"`/`"grace"`,
-  `lammps_pair_style` is instead the literal pair_style line rendered into the
-  template (e.g. `"pace"` or `"grace pad_verbose padding 0.1"`).
-- `lammps_al.run.inputs.LammpsSamplingInput` — the JSON contract between the
-  host-side sampler and the cluster-side payload (a `remote_handler.ScriptInput`
-  subclass).
-- `lammps_al.run.scripts.lammps_sampling.py` — the cluster-side payload shipped
-  and executed by the sampler; `lammps_al.run.scripts.script_dir()` locates it
-  from a non-editable install. It runs in the remote conda env, which needs
-  `lammps_al` plus whichever `backend`'s stack: MACE (`mace-torch` + a LAMMPS
-  build with ML-IAP + Kokkos-CUDA by default, or the `ML-MACE` package for
-  `lammps_pair_style="mace"`), ACE (`pyace`/pacemaker, conda-forge), or GRACE
-  (`tensorpotential`/gracemaker) -- not on the host.
+You wire the actors together as `Stage`s of a
+`remote_handler.workflows.staged_active_learning.StagedActiveLearningHandler`.
+Each actor's JSON input contract to its cluster payload lives in the matching
+`inputs.py`, and each payload lives in that package's `scripts/`. See the
+module docstrings for the details.
 
-- `lammps_al.embedding.sampler` — `AmorphousEmbeddingSampler`, a second
-  native `remote_handler.Sampler`. Per AL iteration it extracts regions of
-  interest (ROIs) from an uncertainty-tagged trajectory, carves/orients/
-  cleans up an amorphous-matrix box around each (optionally oriented to a
-  detected surface/interface normal via OVITO), and anneals the mobile shell
-  around a frozen ROI core with a multi-stage LAMMPS deck. Two remote stages
-  (`lammps_al.embedding.scripts.extract`/`embedding_anneal`), each its own
-  `SingleScriptTask`, potentially on different machines/envs. Needs the
-  `[run]` extra; `topology_mode` in `{"surface", "interface"}` additionally
-  needs the `[embedding]` extra (`ovito`) on the extraction machine. Supports
-  `stub=True` for cluster-free dry runs.
-- `lammps_al.embedding.inputs` — `MatrixEmbeddingInput`/`EmbeddingAnnealInput`,
-  the JSON contracts for the two embedding payloads.
-- `lammps_al.embedding.scripts.{extract,embedding_anneal}.py` — the
-  cluster-side payloads; `lammps_al.embedding.scripts.script_dir()` locates
-  them from a non-editable install. `cleanup.py`/`geometry.py`/
-  `surface_mesh.py` hold the importable ROI-clustering/box-carving/
-  normal-detection helpers `extract.py` builds on.
+Every actor accepts `stub=True`, which dry-runs it with mock outputs and no
+cluster.
 
-## Uncertainty-driven sampling
-
-The sampler is a MACE **committee** driver: it runs one MD trajectory, evaluates
-per-atom force disagreement across the committee, aggregates it locally within
-`uncertainty_cutoff_radius`, splits the trajectory into `num_samples` segments,
-and emits the peak-uncertainty frame of each segment as a labelling candidate.
-Reducing that candidate pool further (diversity/novelty filtering) is a
-`remote_handler` *selector* concern, not the sampler's.
-
-## Install (local dev)
-
-`remote_handler` is pinned by a public HTTPS git URL on GitHub, so it
-installs directly with no SSH key or token. To work against unpushed or local
-`remote_handler` changes (or offline), install a sibling checkout editable,
-then this project with `--no-deps`:
+## Install
 
 ```bash
-# Either (from GitHub):
-pip install -e ".[run]"
+pip install -e ".[run]"        # host side: remote_handler + the actors
+pip install -e ".[all]"        # everything except ace_tensorpot_gpu
+```
 
-# Or (offline / sibling checkout):
-pip install -e ../remote_handler        # provides the [run] dependency
+| Extra | Provides |
+|---|---|
+| `run` | `remote_handler`, needed by every actor |
+| `ace` / `grace` / `mace` | Committee backends (pacemaker, gracemaker, MACE) |
+| `ace_tensorpot_gpu` | Old TensorPotential API for GPU ACE fitting and scoring. **Conflicts with `grace`**, so install it in its own environment. |
+| `embedding` | `ovito`, for `ROIExtractor` in `"surface"`/`"interface"` topology mode. On headless nodes, install it via conda. |
+| `label` | `dftd3`, for `VaspD3Evaluator` |
+| `dashboard` | `alviz`, `matscipy`, `pyyaml` |
+| `dev` | `pytest`, `pre-commit` |
+
+The cluster environment that runs a payload needs `lammps_al` itself, plus
+the stack for the backend you use. For MACE in production, that means a
+LAMMPS build with ML-IAP and Kokkos-CUDA.
+
+To develop against a local `remote_handler` checkout:
+
+```bash
+pip install -e ../remote_handler
 pip install -e ".[dev]" --no-deps
 ```
 
-The host side needs only `remote_handler` + `ase` + `numpy`. The **cluster**
-conda env that runs the payload additionally needs `lammps_al` (for the input
-schema), `mace-torch`, `torch`, and (production default) a LAMMPS build with
-ML-IAP + Kokkos-CUDA.
+With uv, `uv sync --extra all` works, but `--all-extras` does not because of
+the `grace` / `ace_tensorpot_gpu` conflict. That conflict is declared under
+`[tool.uv]` in `pyproject.toml`.
 
-Versions come from git tags via `setuptools-scm`: tag `vX.Y.Z` and
-`lammps_al.__version__` follows (refreshes on reinstall, not on a bare pull).
+Versions come from git tags via `setuptools-scm`. See `CHANGELOG.md` for the
+release procedure.
+
+## Running a campaign
+
+`examples/paper_example5_CuH2O_AME/` is the complete workflow behind the
+paper's Cu/water interface example:
+
+```
+LammpsSampler → CommitteeUncertaintySelector → ROIExtractor
+  → EmbeddingAnnealer → VaspD3Evaluator → AceModelTrainer
+```
+
+`run_al.py` sets up each cluster from a `ClusterConfig` JSON and a SLURM
+template in `config/templates/`, and reaches it through an SSH alias. These
+files, the conda environments and the data paths are all specific to our
+group, so adapt them before running, and start with `STUB = True`.
+
+To render a campaign's diagnostics as a multipage PDF (requires the
+`[dashboard]` extra):
+
+```bash
+lammps-al dashboard <calchome> --help
+```
 
 ## Tests
 
 ```bash
-pytest                    # all tiers (each self-skips when its dep is absent)
-pytest -m local           # pure payload logic (ase+numpy+jinja2 only)
-pytest -m integration     # sampler/input + MACE-committee scoring (needs remote_handler + mace)
-pytest -m lammps          # real lmp smoke test (needs a MACE-enabled lmp on PATH)
+pytest                  # all tiers; each skips itself when its deps are missing
+pytest -m local         # pure payload logic (ase, numpy, jinja2)
+pytest -m integration   # actors + CPU committee scoring (remote_handler, mace)
+pytest -m lammps        # end-to-end MD smoke test (needs a MACE-enabled lmp)
 ```
 
-Three tiers cover the sampling machinery at rising cost:
-
-- **`local`** — the payload's pure helpers (jinja render, local-uncertainty
-  aggregation, segment/argmax selection) with no producer, MACE, or LAMMPS.
-- **`integration`** — the sampler + input schema, and `get_samples_from_dump`
-  driven end-to-end on CPU with a real MACE committee over a synthesized LAMMPS
-  dump (no `lmp`, no GPU). Self-skips when `remote_handler`/`mace` are absent.
-- **`lammps`** — a full end-to-end smoke run against a real MACE-enabled `lmp`
-  (compile model → short MD → committee-score → select). Self-skips unless
-  such an `lmp` is on PATH; in CI it runs on the prebuilt `lammps-mace` image
-  (`docker/Dockerfile.lammps-mace`) -- the same image reproduces this tier
-  locally (`docker run`, see that Dockerfile's header). It runs with
-  `lammps_pair_style="mace"` (LAMMPS's native `pair_style mace`, CPU-only,
-  no Kokkos needed), **not** the production `"mliap"` default -- the ML-IAP
-  route's ghost-atom message passing is Kokkos-CUDA-only, so it cannot run
-  in this CPU tier. See `lammps_sampling.py`'s module docstring for the full
-  story; production is unaffected by any of this.
-
-The payload is import-safe and its accelerator flags / MACE device / pair
-style are all configurable (`LammpsSamplingInput.lammps_args` / `device` /
-`lammps_pair_style`, defaulting to the production KOKKOS-on-GPU + `"mliap"`
-behaviour) — which is what lets the `lammps` tier opt into a CPU-runnable
-configuration for CI/local testing without changing what a real deployment
-gets by default.
-
-## Run an AL loop
-
-`examples/mace_md_AL/` is a runnable Cu/Co surface reference (its own cluster
-`config/`, committee `inputs/models/`, and `run_al.py`). It bundles hard-coded
-paths from a prior user — adapt them before running. Start with `stub=True`.
-
-`examples/amorphous_embedding_AL/` has two runnable `AmorphousEmbeddingSampler`
-references driving a single sampling step directly against the sampler (not a
-full AL loop): `ame1` (Cu/H2O interface, `topology_mode="interface"`,
-two-stage anneal) and `ame2` (bulk Si/SiO2, `topology_mode="bulk"`,
-single-stage anneal), both driven by a GRACE foundation-model potential. Each
-bundles its own `inputs.zip`/`results.zip` and hard-coded paths from a prior
-user (conda/LAMMPS/model paths) — adapt `run_remote.py` before running.
+The `lammps` tier runs in CI inside the image built from
+`docker/Dockerfile.lammps-mace`, and the same image reproduces it locally.
+That tier uses `lammps_pair_style="mace"` (CPU, native `pair_style mace`)
+rather than the production `"mliap"` coupling, which needs Kokkos-CUDA.
 
 ## Conventions
 
-- Formatting is enforced by pre-commit: **black** and **isort** both at
-  `--line-length 79` (isort `--profile black`).
-- `remote_handler` labels ground-truth energies/forces with `REF_energy` /
-  `REF_forces`; the sampler tags candidates with `max_uncertainty` /
+- pre-commit enforces formatting: black and isort, both at line length 79.
+- Ground-truth labels are stored as `REF_energy` / `REF_forces`. Uncertainty
+  annotations are stored as `uncertainty` (per atom) and `max_uncertainty` /
   `mean_uncertainty`.
-- The run side needs `REMOTE_HANDLER_CONFIG_DIR` (SSH/cluster config) and, for
-  the LAMMPS input template, whatever `template_path` you pass the sampler.
+
+## License
+
+MIT. See `LICENSE.md`.
